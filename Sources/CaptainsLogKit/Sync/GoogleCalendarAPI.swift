@@ -4,10 +4,10 @@ import Foundation
 
 public enum GoogleAPIError: Error, LocalizedError {
     /// `reason` is such as `accessNotConfigured`, when the API isn't enabled in the OAuth client's project.
-    case http(status: Int, message: String?, reason: String?)
+    case http(service: String, status: Int, message: String?, reason: String?)
     case repeatedPage
 
-    init(status: Int, body: Data) {
+    init(service: String, status: Int, body: Data) {
         struct Envelope: Decodable {
             struct Detail: Decodable {
                 let message: String?
@@ -17,15 +17,15 @@ public enum GoogleAPIError: Error, LocalizedError {
             let error: Detail
         }
         let detail = (try? JSONDecoder().decode(Envelope.self, from: body))?.error
-        self = .http(status: status, message: detail?.message, reason: detail?.errors?.first?.reason)
+        self = .http(service: service, status: status, message: detail?.message, reason: detail?.errors?.first?.reason)
     }
 
     public var errorDescription: String? {
         switch self {
-        case .http(let status, let message, let reason):
-            "Google Calendar returned \(status): \(message ?? "no message")\(reason.map { " (\($0))" } ?? "")"
+        case .http(let service, let status, let message, let reason):
+            "\(service) returned \(status): \(message ?? "no message")\(reason.map { " (\($0))" } ?? "")"
         case .repeatedPage:
-            "Google Calendar sent the same page twice"
+            "Google sent the same page twice"
         }
     }
 }
@@ -99,11 +99,8 @@ public struct GoogleCalendarAPI: Sendable {
     /// Timed events, the only ones the app writes to, all come from the primary calendar.
     private static func primaryEvent(_ id: String) -> [String] { ["calendars", "primary", "events", id] }
 
-    /// Retries once on a 401, with a refreshed token.
     private func request(_ method: String, _ path: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> Data {
-        var retried = false
-        while true {
-            let token = try await auth.accessToken()
+        try await auth.send("Google Calendar", via: send) { token in
             var request = URLRequest(url: Self.url(path, query: query), timeoutInterval: 60)
             request.httpMethod = method
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -111,16 +108,8 @@ public struct GoogleCalendarAPI: Sendable {
                 request.httpBody = body
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
-            let (data, response) = try await send(request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 401, !retried {
-                await auth.reject(token)
-                retried = true
-                continue
-            }
-            guard (200..<300).contains(status) else { throw GoogleAPIError(status: status, body: data) }
-            return data
-        }
+            return request
+        }.0
     }
 
     /// Each segment percent-encoded: calendar ids hold `#` and `@`.

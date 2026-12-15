@@ -24,8 +24,8 @@ public struct GoogleClient: Decodable, Sendable {
     }
 }
 
-/// Where an in-app calendar login has got.
-public enum CalendarLoginState: Equatable, Sendable {
+/// Where an in-app Google login has got.
+public enum GoogleLoginState: Equatable, Sendable {
     case idle
     /// Opening the local port Google redirects to.
     case starting
@@ -51,20 +51,23 @@ public enum GoogleLoginError: Error, LocalizedError {
 
 public enum GoogleLogin {
     /// The full scope: the app declines and deletes events as well as reading them.
-    public static let scope = "https://www.googleapis.com/auth/calendar"
+    public static let calendarScope = "https://www.googleapis.com/auth/calendar"
+    /// Only the files the app creates: the backup folder and what's in it.
+    public static let driveScope = "https://www.googleapis.com/auth/drive.file"
 
     /// The OAuth loopback flow for installed apps, with PKCE. Hands `onURL` the consent link, waits on
     /// 127.0.0.1 for Google's redirect, exchanges the code and saves the login, replacing any other.
+    /// Asks for `scope` on top of those already granted, so one login covers Calendar and Drive.
     /// Cancelling or timing out closes the port.
     public static func run(
-        client: GoogleClient, timeout: Duration, onURL: @escaping @Sendable (URL) -> Void
+        client: GoogleClient, scope: String, timeout: Duration, onURL: @escaping @Sendable (URL) -> Void
     ) async throws {
         let verifier = randomString()
         let state = randomString()
         let server = try await LoopbackServer.start()
         defer { server.stop() }
         let redirect = "http://127.0.0.1:\(server.port)"
-        onURL(authURL(client: client, redirect: redirect, challenge: challenge(for: verifier), state: state))
+        onURL(authURL(client: client, scope: scope, redirect: redirect, challenge: challenge(for: verifier), state: state))
 
         let code = try await withThrowingTaskGroup(of: String.self) { group in
             group.addTask { try await code(from: server, state: state) }
@@ -94,13 +97,14 @@ public enum GoogleLogin {
     }
 
     /// `access_type=offline` and `prompt=consent`, so a refresh token always comes back.
-    static func authURL(client: GoogleClient, redirect: String, challenge: String, state: String) -> URL {
+    static func authURL(client: GoogleClient, scope: String, redirect: String, challenge: String, state: String) -> URL {
         var components = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
         components.queryItems = [
             URLQueryItem(name: "client_id", value: client.clientID),
             URLQueryItem(name: "redirect_uri", value: redirect),
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "include_granted_scopes", value: "true"),
             URLQueryItem(name: "code_challenge", value: challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "state", value: state),
@@ -146,7 +150,7 @@ public enum GoogleLogin {
                 request.respond("400 Bad Request", "Google didn't send a code. Start the login again from Captain's Log.")
                 continue
             }
-            request.respond("200 OK", "Logged in to Google Calendar. You can close this tab and go back to Captain's Log.")
+            request.respond("200 OK", "Logged in to Google. You can close this tab and go back to Captain's Log.")
             return code
         }
         throw CancellationError()

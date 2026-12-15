@@ -4,7 +4,7 @@ import CaptainsLogKit
 
 /// The one thing to do next to set up a sync source. Most terminal steps open a browser, so the app
 /// shows the command to paste rather than running it, and rechecks when it comes back to the front.
-/// The calendar login is the exception when the build carries the OAuth client: the app runs it.
+/// The Google login is the exception when the build carries the OAuth client: the app runs it.
 struct SetupInstruction {
     let title: String
     let message: String
@@ -36,6 +36,8 @@ struct SetupInstruction {
         }
     }
 
+    static let noOAuthClient = "This build doesn't carry a Google OAuth client, so it can't log in. Put one in GoogleClient.json and rebuild, as docs/building-from-source.md says."
+
     static func calendar(_ setup: SourceSetup?, canLogIn: Bool) -> SetupInstruction? {
         switch setup {
         case .notLoggedIn where canLogIn:
@@ -51,7 +53,7 @@ struct SetupInstruction {
         case .notLoggedIn, .missingScope:
             SetupInstruction(
                 title: "Log in to Google Calendar",
-                message: "This build doesn't carry a Google OAuth client, so it can't log in. Put one in GoogleClient.json and rebuild, as docs/building-from-source.md says.")
+                message: noOAuthClient)
         case .notInstalled, .notConfigured, .ready, nil:
             nil
         }
@@ -84,7 +86,7 @@ struct SetupInstructionView: View {
                 RepoField()
             }
             if instruction.logsInToCalendar {
-                CalendarLoginControl(centered: centered)
+                GoogleLoginControl(scope: GoogleLogin.calendarScope, centered: centered)
             }
         }
         .frame(maxWidth: centered ? 460 : .infinity, alignment: centered ? .center : .leading)
@@ -98,18 +100,19 @@ struct SetupInstructionView: View {
     }
 }
 
-/// Starts the login, then offers Google's link. It opens in the default browser, or can be copied into
-/// the browser profile signed in to the work account.
-struct CalendarLoginControl: View {
-    let centered: Bool
+/// Starts the login for `scope`, then offers Google's link. It opens in the default browser, or can be
+/// copied into the browser profile signed in to the work account.
+struct GoogleLoginControl: View {
+    let scope: String
+    var centered = false
     @Environment(SyncCoordinator.self) private var sync
     @State private var copied = false
 
     var body: some View {
         VStack(alignment: centered ? .center : .leading, spacing: 8) {
-            switch sync.calendarLogin {
+            switch state {
             case .idle, .failed:
-                if case .failed(let reason) = sync.calendarLogin {
+                if case .failed(let reason) = state {
                     Text(reason)
                         .font(.caption)
                         .foregroundStyle(.red)
@@ -117,8 +120,9 @@ struct CalendarLoginControl: View {
                         .textSelection(.enabled)
                         .multilineTextAlignment(centered ? .center : .leading)
                 }
-                Button("Log In to Google…") { sync.startCalendarLogin() }
+                Button("Log In to Google…") { sync.startGoogleLogin(scope: scope) }
                     .buttonStyle(.borderedProminent)
+                    .disabled(sync.googleLogin != .idle && !isFailed(sync.googleLogin))
             case .starting:
                 ProgressView().controlSize(.small)
             case .waiting(let url):
@@ -133,7 +137,7 @@ struct CalendarLoginControl: View {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     }
                     .help("Copy the link, for another browser")
-                    Button("Cancel") { sync.cancelCalendarLogin() }
+                    Button("Cancel") { sync.cancelGoogleLogin() }
                 }
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
@@ -148,6 +152,13 @@ struct CalendarLoginControl: View {
             try? await Task.sleep(for: .seconds(2))
             copied = false
         }
+    }
+
+    /// Another scope's login shows as idle here, with the button disabled while it runs.
+    private var state: GoogleLoginState { sync.googleLoginScope == scope ? sync.googleLogin : .idle }
+
+    private func isFailed(_ state: GoogleLoginState) -> Bool {
+        if case .failed = state { true } else { false }
     }
 }
 
@@ -216,8 +227,9 @@ struct SyncStatusLabel: View {
 
     /// The errors a new user hits, said in words, with the raw error after.
     static func explain(_ error: String, source: SyncSource) -> String {
-        if source == .calendar, error.contains("accessNotConfigured") {
-            return "The Google Calendar API isn't enabled in the Google Cloud project of this build's OAuth client. (\(error))"
+        if error.contains("accessNotConfigured") {
+            let api = source == .backup ? "Google Drive" : "Google Calendar"
+            return "The \(api) API isn't enabled in the Google Cloud project of this build's OAuth client. (\(error))"
         }
         return error
     }

@@ -6,7 +6,7 @@ struct BackupCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "backup",
         abstract: "Encrypt a snapshot of the store into Google Drive, as the app does on schedule",
-        discussion: "Safe while the app is running. Keeps the newest backups, as many as Settings → Backups says. Needs backups set up in Settings → Backups first. Records in `status` like the app's backups."
+        discussion: "Safe while the app is running. Keeps the newest backups, as many as Settings → Backups says, moving older ones to Drive's trash. Needs backups set up in Settings → Backups first. Records in `status` like the app's backups."
     )
 
     @Flag(name: .long, help: "Pretty-print JSON output")
@@ -23,13 +23,14 @@ struct BackupCommand: AsyncParsableCommand {
         }
         try printJSON(
             BackupDTO(
-                file: created.file.url.path(percentEncoded: false), date: created.file.date, size: created.file.size,
-                pruned: created.pruned),
+                file: created.file.name, location: Backup.defaultStorage.location, date: created.file.date,
+                size: created.file.size, pruned: created.pruned),
             pretty: pretty)
     }
 
     struct BackupDTO: Encodable {
         let file: String
+        let location: String
         let date: Date
         let size: Int64
         let pruned: [String]
@@ -40,12 +41,16 @@ struct BackupSetup: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "backup-setup",
         abstract: "Create the backup key in Google Drive, protected by a passphrase. Interactive: run it in a terminal",
-        discussion: "Once per person, like Set Up Backups in Settings → Backups. Refuses if the key exists, since a new one would make every existing backup unreadable."
+        discussion: "Once per person, like Set Up Backups in Settings → Backups. Needs the Google Drive login from Settings → Backups. Refuses if the key exists, since a new one would make every existing backup unreadable."
     )
 
     mutating func run() async throws {
         guard isatty(STDIN_FILENO) == 1 else {
             throw ValidationError("Setup is interactive; run captains-log backup-setup in a terminal.")
+        }
+        let storage = Backup.defaultStorage
+        guard try !storage.needsLogin() else {
+            throw ValidationError("Not logged in to Google Drive. Log in in Captain's Log's Settings → Backups first.")
         }
         say("Backups are encrypted with a key that is itself protected by a passphrase.")
         say("If you forget the passphrase, every backup is unreadable. Nobody can recover it.")
@@ -64,11 +69,11 @@ struct BackupSetup: AsyncParsableCommand {
             }
         }
         do {
-            try await Backup.createKey(passphrase: passphrase)
+            try await Backup.createKey(passphrase: passphrase, storage: storage)
         } catch {
             throw ValidationError(error.localizedDescription)
         }
-        say("Backup key created in \(Backup.directory.path(percentEncoded: false))")
+        say("Backup key created in \(storage.location)")
         say("Run: captains-log backup")
     }
 }
@@ -83,8 +88,9 @@ struct Restore: AsyncParsableCommand {
         guard isatty(STDIN_FILENO) == 1 else {
             throw ValidationError("Restore is interactive; run captains-log restore in a terminal.")
         }
+        let storage = Backup.defaultStorage
         do {
-            try Backup.checkCanRestore()
+            try await Backup.checkCanRestore(storage: storage)
         } catch {
             throw ValidationError(error.localizedDescription)
         }
@@ -96,11 +102,16 @@ struct Restore: AsyncParsableCommand {
             }
         }
 
-        let backups = Backup.backups()
-        guard !backups.isEmpty else {
-            throw ValidationError("No backups in \(Backup.directory.path(percentEncoded: false))")
+        let backups: [Backup.File]
+        do {
+            backups = try await Backup.backups(storage: storage)
+        } catch {
+            throw ValidationError(error.localizedDescription)
         }
-        say("Backups in \(Backup.directory.path(percentEncoded: false)), newest first:")
+        guard !backups.isEmpty else {
+            throw ValidationError("No backups in \(storage.location)")
+        }
+        say("Backups in \(storage.location), newest first:")
         for (index, backup) in backups.enumerated() {
             say(String(format: "%3d) ", index + 1) + "\(label(backup))  (\(backup.size.formatted(.byteCount(style: .file))))")
         }
@@ -115,10 +126,10 @@ struct Restore: AsyncParsableCommand {
         }
         let backup = chosen!
 
-        say("Decrypting \(backup.url.lastPathComponent). Older backups may download from Drive first.")
+        say("Downloading and decrypting \(backup.name).")
         let aside: URL?
         do {
-            aside = try await Backup.restore(backup) { aside in
+            aside = try await Backup.restore(backup, storage: storage) { aside in
                 say("")
                 say("This replaces your data with the backup from \(label(backup)).")
                 if let aside { say("Your current data folder moves to: \(aside.path(percentEncoded: false))") }

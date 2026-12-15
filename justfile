@@ -237,20 +237,17 @@ test-only PATTERN:
 db:
     sqlite3 "{{db_path}}"
 
-# Encrypt a snapshot of the real store (safe while the app is running) into Google Drive. Run backup-setup once first
+# Encrypt a snapshot of the real store (safe while the app is running) into Google Drive. With the installed CLI, which reads the Google login without a Keychain prompt; a debug build would prompt after every rebuild
 backup:
-    swift build -q --product captains-log
-    .build/debug/captains-log backup --pretty
+    captains-log backup --pretty
 
-# Create the backup key in Google Drive, protected by a passphrase. Once per person; refuses if the key exists
+# Create the backup key in Google Drive, protected by a passphrase, with the installed CLI. Once per person; refuses if the key exists
 backup-setup:
-    swift build -q --product captains-log
-    .build/debug/captains-log backup-setup
+    captains-log backup-setup
 
-# Replace the real store with a backup from Google Drive (captains-log restore). Asks for the passphrase; moves the current data aside
+# Replace the real store with a backup from Google Drive (captains-log restore), with the installed CLI. Asks for the passphrase; moves the current data aside
 restore:
-    swift build -q --product captains-log
-    .build/debug/captains-log restore
+    captains-log restore
 
 # Show local data store info
 data-info:

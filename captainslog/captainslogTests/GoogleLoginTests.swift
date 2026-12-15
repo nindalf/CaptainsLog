@@ -10,7 +10,7 @@ struct GoogleLoginTests {
     private func start(timeout: Duration = .seconds(30)) async throws -> (URL, Task<Void, Error>) {
         let (links, continuation) = AsyncStream.makeStream(of: URL.self)
         let login = Task { [client] in
-            try await GoogleLogin.run(client: client, timeout: timeout) { continuation.yield($0) }
+            try await GoogleLogin.run(client: client, scope: GoogleLogin.calendarScope, timeout: timeout) { continuation.yield($0) }
         }
         var iterator = links.makeAsyncIterator()
         return (try #require(await iterator.next()), login)
@@ -32,6 +32,7 @@ struct GoogleLoginTests {
         defer { login.cancel() }
         let items = Dictionary(uniqueKeysWithValues: URLComponents(url: link, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value ?? "") })
         #expect(items["scope"] == "https://www.googleapis.com/auth/calendar")
+        #expect(items["include_granted_scopes"] == "true")
         #expect(items["access_type"] == "offline")
         #expect(items["prompt"] == "consent")
         #expect(items["code_challenge_method"] == "S256")

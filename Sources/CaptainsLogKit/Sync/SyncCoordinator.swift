@@ -14,10 +14,16 @@ public final class SyncCoordinator {
     public private(set) var githubSetup: SourceSetup?
     /// Nil until a check succeeds. A failed check keeps the last state rather than reading as logged out.
     public private(set) var calendarSetup: SourceSetup?
-    public private(set) var backupStage: Backup.Stage?
+    /// Nil until a check succeeds. Checking the key and listing backups needs Drive, so a failed check keeps
+    /// the last status and says why in `backupCheckError`.
+    public private(set) var backupStatus: Backup.Status?
+    public private(set) var backupCheckError: String?
+    public var backupStage: Backup.Stage? { backupStatus?.stage }
     /// Each source's last success and failure, reloaded after every sync and by `refreshSetup`.
     public private(set) var history = SyncHistory.load()
-    public private(set) var calendarLogin = CalendarLoginState.idle
+    public private(set) var googleLogin = GoogleLoginState.idle
+    /// The scope the current or last login asked for, so each login button shows only its own.
+    public private(set) var googleLoginScope: String?
 
     private let container: ModelContainer
     private let settings: AppSettings
@@ -26,6 +32,7 @@ public final class SyncCoordinator {
     private var githubTask: Task<Void, Never>?
     private var calendarTask: Task<Void, Never>?
     private var backupTask: Task<Void, Never>?
+    private var backupChecks = 0
 
     public init(container: ModelContainer, settings: AppSettings, googleClient: GoogleClient? = nil) {
         self.container = container
@@ -105,11 +112,12 @@ public final class SyncCoordinator {
         async let github = SetupCheck.github(repos: settings.repos)
         if let calendar = SetupCheck.calendar() { calendarSetup = calendar }
         githubSetup = await github
-        backupStage = Backup.status().stage
         history = SyncHistory.load()
-        guard !Store.isScratch else { return }
-        if githubSetup == .ready, let wasGitHub, wasGitHub != .ready { syncGitHubNow() }
-        if calendarSetup == .ready, let wasCalendar, wasCalendar != .ready { syncCalendarNow() }
+        if !Store.isScratch {
+            if githubSetup == .ready, let wasGitHub, wasGitHub != .ready { syncGitHubNow() }
+            if calendarSetup == .ready, let wasCalendar, wasCalendar != .ready { syncCalendarNow() }
+        }
+        await refreshBackupStatus()
     }
 
     /// The repos to sync changed: recheck, and sync so a new repo's PRs show at once.
@@ -118,35 +126,58 @@ public final class SyncCoordinator {
         if githubSetup == .ready, !Store.isScratch { syncGitHubNow() }
     }
 
-    // MARK: - Calendar login
+    /// Rechecks backup setup and lists the backups. A sandbox's checks look at its own login and Drive folder.
+    /// Checks can overlap; only the latest one started counts.
+    public func refreshBackupStatus() async {
+        backupChecks += 1
+        let check = backupChecks
+        do {
+            let status = try await Backup.status()
+            guard check == backupChecks else { return }
+            backupStatus = status
+            backupCheckError = nil
+        } catch {
+            guard check == backupChecks else { return }
+            backupCheckError = error.localizedDescription
+            logger.error("Couldn't check backups: \(error)")
+        }
+    }
+
+    // MARK: - Google login
 
     /// Only a build that carries the OAuth client can log in.
-    public var canLogInToCalendar: Bool { googleClient != nil }
+    public var canLogInToGoogle: Bool { googleClient != nil }
 
-    /// Waits for the user to finish in the browser, then rechecks, which syncs once the login is ready.
-    public func startCalendarLogin() {
+    /// Asks for `scope` on top of what the login has. Waits for the user to finish in the browser, then
+    /// rechecks, which syncs once the calendar is ready.
+    public func startGoogleLogin(scope: String) {
         guard let googleClient, loginTask == nil else { return }
-        calendarLogin = .starting
+        googleLogin = .starting
+        googleLoginScope = scope
         loginTask = Task {
             defer { loginTask = nil }
             do {
-                try await GoogleLogin.run(client: googleClient, timeout: .seconds(15 * 60)) { url in
+                try await GoogleLogin.run(client: googleClient, scope: scope, timeout: .seconds(15 * 60)) { url in
                     Task { @MainActor in
-                        if self.calendarLogin == .starting { self.calendarLogin = .waiting(url) }
+                        if self.googleLogin == .starting { self.googleLogin = .waiting(url) }
                     }
                 }
-                calendarLogin = .idle
+                // Google's consent page lets the user untick what was asked for.
+                let granted = (try? GoogleKeychain.grantedScopes()) ?? []
+                googleLogin = granted.contains(scope)
+                    ? .idle : .failed("The login didn't allow the access asked for. Log in again and leave it ticked.")
             } catch is CancellationError {
-                calendarLogin = .idle
+                googleLogin = .idle
             } catch {
-                calendarLogin = .failed(error.localizedDescription)
+                googleLogin = .failed(error.localizedDescription)
             }
             refreshCalendarSetup()
+            await refreshBackupStatus()
         }
     }
 
     /// Closes the port Google would redirect to.
-    public func cancelCalendarLogin() {
+    public func cancelGoogleLogin() {
         loginTask?.cancel()
     }
 
@@ -221,11 +252,6 @@ public final class SyncCoordinator {
     public func backUp() async {
         guard !isBackingUp else { return }
         isBackingUp = true
-        defer {
-            isBackingUp = false
-            backupStage = Backup.status().stage
-            history = SyncHistory.load()
-        }
         do {
             _ = try await Backup.run(keep: settings.backupKeep)
             SyncHistory.update { $0.recordSuccess(.backup) }
@@ -236,6 +262,9 @@ public final class SyncCoordinator {
             SyncHistory.update { $0.recordFailure(.backup, error: error.localizedDescription) }
             logger.error("Backup failed: \(error)")
         }
+        await refreshBackupStatus()
+        history = SyncHistory.load()
+        isBackingUp = false
     }
 
     /// Removes records past the retention set in Settings. Every rule is on by default.

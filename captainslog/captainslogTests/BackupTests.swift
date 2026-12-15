@@ -9,11 +9,13 @@ struct BackupTests {
     private let root: URL
     private let store: URL
     private let backups: URL
+    private let storage: LocalBackupStorage
 
     init() async throws {
         root = FileManager.default.temporaryDirectory.appending(path: "BackupTests-\(UUID().uuidString)")
         store = root.appending(path: "CaptainsLog")
         backups = root.appending(path: "backups")
+        storage = LocalBackupStorage(directory: backups)
         try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: backups, withIntermediateDirectories: true)
         _ = try await runProcess(findExecutable("age-keygen")!, arguments: ["-o", path(backups.appending(path: "identity.age"))])
@@ -29,12 +31,12 @@ struct BackupTests {
         try #require(FileManager.default.fileExists(atPath: path(store.appending(path: "CaptainsLog.store-wal"))))
         try Data("{}".utf8).write(to: store.appending(path: "sync-history.json"))
 
-        let created = try await Backup.create(storeDirectory: store, backupDirectory: backups, keep: 5)
-        #expect(Backup.backups(in: backups).map(\.url.lastPathComponent) == [created.file.url.lastPathComponent])
+        let created = try await Backup.create(storeDirectory: store, storage: storage, keep: 5)
+        #expect(try await Backup.backups(storage: storage).map(\.name) == [created.file.name])
         try exec(db, "INSERT INTO t VALUES (99);")
 
         var offered: URL?
-        let aside = try await Backup.restore(created.file, storeDirectory: store, backupDirectory: backups) {
+        let aside = try await Backup.restore(created.file, storeDirectory: store, storage: storage) {
             offered = $0
             return true
         }
@@ -47,62 +49,94 @@ struct BackupTests {
 
     @Test func declinedRestoreChangesNothing() async throws {
         _ = try await runProcess("/usr/bin/sqlite3", arguments: [path(store.appending(path: "CaptainsLog.store")), "CREATE TABLE t(x); INSERT INTO t VALUES (1);"])
-        let created = try await Backup.create(storeDirectory: store, backupDirectory: backups, keep: 5)
+        let created = try await Backup.create(storeDirectory: store, storage: storage, keep: 5)
         await #expect(throws: BackupError.self) {
-            _ = try await Backup.restore(created.file, storeDirectory: store, backupDirectory: backups) { _ in false }
+            _ = try await Backup.restore(created.file, storeDirectory: store, storage: storage) { _ in false }
         }
         let left = try FileManager.default.contentsOfDirectory(atPath: path(root)).sorted()
         #expect(left == ["CaptainsLog", "backups"])
         try? FileManager.default.removeItem(at: root)
     }
 
-    @Test func pruneKeepsTheNewestByNameAndClearsStalePartials() throws {
+    @Test func pruneKeepsTheNewestByNameAndNothingElse() async throws {
         let names = ["CaptainsLog-2026-10-01T090000.tar.xz.age", "CaptainsLog-2026-10-03T090000.tar.xz.age",
-                     "CaptainsLog-2026-10-02T090000.tar.xz.age", "CaptainsLog-2026-10-04T090000.tar.xz.age.partial",
+                     "CaptainsLog-2026-10-02T090000.tar.xz.age", "CaptainsLog-2026-09-01T090000.tar.xz.age.partial",
                      "notes.txt"]
         for name in names { try Data().write(to: backups.appending(path: name)) }
-        let now = Date.now.addingTimeInterval(2 * 86400)
 
-        #expect(Backup.prune(backups, keep: 2, now: now) == ["CaptainsLog-2026-10-01T090000.tar.xz.age"])
+        #expect(try await Backup.prune(storage, keep: 2) == ["CaptainsLog-2026-10-01T090000.tar.xz.age"])
         let left = try FileManager.default.contentsOfDirectory(atPath: path(backups)).sorted()
-        #expect(left == ["CaptainsLog-2026-10-02T090000.tar.xz.age", "CaptainsLog-2026-10-03T090000.tar.xz.age",
-                         "identity.age", "notes.txt", "recipient.txt"])
+        #expect(left == ["CaptainsLog-2026-09-01T090000.tar.xz.age.partial", "CaptainsLog-2026-10-02T090000.tar.xz.age",
+                         "CaptainsLog-2026-10-03T090000.tar.xz.age", "identity.age", "notes.txt", "recipient.txt"])
         try? FileManager.default.removeItem(at: root)
     }
 
     @Test func aNewKeyDecryptsBackupsWithItsPassphraseAndIsNeverReplaced() async throws {
         let keyed = root.appending(path: "keyed")
+        let keyedStorage = LocalBackupStorage(directory: keyed)
         let passphrase = "correct horse battery"
-        try await Backup.createKey(passphrase: passphrase, in: keyed)
-        for name in ["identity.age", "recipient.txt"] {
-            let attributes = try FileManager.default.attributesOfItem(atPath: path(keyed.appending(path: name)))
-            #expect(attributes[.posixPermissions] as? Int == 0o444)
-        }
+        try await Backup.createKey(passphrase: passphrase, storage: keyedStorage)
+        #expect(try await Backup.status(storage: keyedStorage).stage == .ready)
         let identity = try Data(contentsOf: keyed.appending(path: "identity.age"))
         #expect(String(decoding: identity, as: UTF8.self).hasPrefix("age-encryption.org/v1"))
 
         _ = try await runProcess("/usr/bin/sqlite3", arguments: [path(store.appending(path: "CaptainsLog.store")), "CREATE TABLE t(x); INSERT INTO t VALUES (7);"])
-        let created = try await Backup.create(storeDirectory: store, backupDirectory: keyed, keep: 5)
-        // What a restore does, with script(1) standing in for the person typing the passphrase.
+        let created = try await Backup.create(storeDirectory: store, storage: keyedStorage, keep: 5)
+        // What a restore does, with script(1) standing in for the person typing the passphrase. A local
+        // file's id is its path.
         let archive = root.appending(path: "decrypted.tar.xz")
         _ = try await runProcess(
             "/usr/bin/script",
             arguments: ["-q", "/dev/null", findExecutable("age")!, "-d", "-i", path(keyed.appending(path: "identity.age")),
-                        "-o", path(archive), path(created.file.url)],
+                        "-o", path(archive), created.file.stored.id],
             stdinData: Data((passphrase + "\n").utf8))
         let unpacked = root.appending(path: "unpacked")
         try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
         _ = try await runProcess("/usr/bin/tar", arguments: ["-xJf", path(archive), "-C", path(unpacked)])
         #expect(try values(in: unpacked.appending(path: "CaptainsLog/CaptainsLog.store")) == [7])
 
-        await #expect(throws: BackupError.self) { try await Backup.createKey(passphrase: "another passphrase", in: keyed) }
+        await #expect(throws: BackupError.self) {
+            try await Backup.createKey(passphrase: "another passphrase", storage: keyedStorage)
+        }
         #expect(try Data(contentsOf: keyed.appending(path: "identity.age")) == identity)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    /// Fails uploading `recipient.txt`, as a dropped connection would halfway through setup.
+    private struct FailingRecipient: BackupStorage {
+        let base: LocalBackupStorage
+        var location: String { base.location }
+        func needsLogin() -> Bool { false }
+        func list() throws -> [StoredFile] { try base.list() }
+        func folderURL() -> URL? { base.folderURL() }
+        func download(_ file: StoredFile, to destination: URL) throws { try base.download(file, to: destination) }
+        func upload(_ source: URL, as name: String) throws -> StoredFile {
+            if name == "recipient.txt" { throw BackupError.failed("offline") }
+            return try base.upload(source, as: name)
+        }
+        func delete(_ file: StoredFile) throws { try base.delete(file) }
+    }
+
+    @Test func aSetupThatFailsHalfwayLeavesNoKeyAndCanBeRetried() async throws {
+        let keyed = LocalBackupStorage(directory: root.appending(path: "keyed"))
+        await #expect(throws: BackupError.self) {
+            try await Backup.createKey(passphrase: "correct horse battery", storage: FailingRecipient(base: keyed))
+        }
+        #expect(try keyed.list().isEmpty)
+
+        // Even when the identity couldn't be taken back, it never had a recipient, so a retry replaces it.
+        try Data("stale".utf8).write(to: keyed.directory.appending(path: "identity.age"))
+        try await Backup.createKey(passphrase: "correct horse battery", storage: keyed)
+        #expect(try Data(contentsOf: keyed.directory.appending(path: "identity.age")) != Data("stale".utf8))
+        #expect(try await Backup.status(storage: keyed).stage == .ready)
         try? FileManager.default.removeItem(at: root)
     }
 
     @Test func aShortPassphraseMakesNoKey() async throws {
         let keyed = root.appending(path: "keyed")
-        await #expect(throws: BackupError.self) { try await Backup.createKey(passphrase: "short", in: keyed) }
+        await #expect(throws: BackupError.self) {
+            try await Backup.createKey(passphrase: "short", storage: LocalBackupStorage(directory: keyed))
+        }
         #expect(!FileManager.default.fileExists(atPath: path(keyed.appending(path: "identity.age"))))
         try? FileManager.default.removeItem(at: root)
     }

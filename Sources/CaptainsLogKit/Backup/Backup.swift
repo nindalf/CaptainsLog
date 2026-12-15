@@ -18,21 +18,25 @@ public enum BackupError: Error, LocalizedError {
 public enum Backup {
     /// How far setup has got, in the order the steps happen.
     public enum Stage: Int, Comparable, Sendable {
-        case needsDrive, needsAge, needsKey, ready
+        case needsLogin, needsAge, needsKey, ready
 
         public static func < (lhs: Stage, rhs: Stage) -> Bool { lhs.rawValue < rhs.rawValue }
     }
 
     public struct File: Equatable, Sendable {
-        public let url: URL
+        public let stored: StoredFile
         public let date: Date
-        public let size: Int64
+
+        public var name: String { stored.name }
+        public var size: Int64 { stored.size }
     }
 
     public struct Status: Equatable, Sendable {
         public let stage: Stage
         /// Newest first.
         public let backups: [File]
+        /// The backup folder, once there is one.
+        public let folderURL: URL?
     }
 
     public struct Created: Sendable {
@@ -41,55 +45,52 @@ public enum Backup {
         public let pruned: [String]
     }
 
-    /// `~/Google Drive`. A scratch store gets an empty stand-in beside it, so a sandbox never touches the real Drive.
-    public static var driveDirectory: URL {
-        if let dir = ProcessInfo.processInfo.environment["CAPTAINSLOG_DRIVE_DIR"] { return URL(filePath: dir) }
-        if Store.isScratch { return Store.directory.appending(path: "Google Drive") }
-        return URL.homeDirectory.appending(path: "Google Drive")
-    }
+    private static let identityName = "identity.age"
+    private static let recipientName = "recipient.txt"
 
-    public static var directory: URL {
-        if let dir = ProcessInfo.processInfo.environment["CAPTAINSLOG_BACKUP_DIR"] { return URL(filePath: dir) }
-        return driveDirectory.appending(path: "My Drive/CaptainsLog backups")
-    }
-
-    private static var driveMissing: Bool {
-        ProcessInfo.processInfo.environment["CAPTAINSLOG_BACKUP_DIR"] == nil
-            && !FileManager.default.fileExists(atPath: driveDirectory.path(percentEncoded: false))
-    }
-
-    private static var noDrive: BackupError {
-        .failed("No Google Drive at \(path(driveDirectory)). Install Google Drive for desktop and sign in with your work account (SSO).")
-    }
-
-    public static func status() -> Status {
-        let stage: Stage
-        if driveMissing {
-            stage = .needsDrive
-        } else if findExecutable("age") == nil || findExecutable("age-keygen") == nil {
-            stage = .needsAge
-        } else if !exists(directory.appending(path: "identity.age")) || !exists(directory.appending(path: "recipient.txt")) {
-            stage = .needsKey
-        } else {
-            stage = .ready
+    /// A Drive folder, or the local folder `CAPTAINSLOG_BACKUP_DIR` names.
+    public static var defaultStorage: any BackupStorage {
+        if let dir = ProcessInfo.processInfo.environment["CAPTAINSLOG_BACKUP_DIR"] {
+            return LocalBackupStorage(directory: URL(filePath: dir))
         }
-        return Status(stage: stage, backups: stage == .ready ? backups() : [])
+        return DriveBackupStorage()
+    }
+
+    private static var notLoggedIn: BackupError {
+        .failed("Not logged in to Google Drive. Log in in Captain's Log's Settings → Backups.")
+    }
+
+    /// The login and age are checked without the network; the key and the backups need it.
+    public static func status(storage: any BackupStorage = defaultStorage) async throws -> Status {
+        if try storage.needsLogin() { return Status(stage: .needsLogin, backups: [], folderURL: nil) }
+        if findExecutable("age") == nil || findExecutable("age-keygen") == nil {
+            return Status(stage: .needsAge, backups: [], folderURL: nil)
+        }
+        let files = try await storage.list()
+        let folderURL = try await storage.folderURL()
+        guard hasKey(files) else { return Status(stage: .needsKey, backups: [], folderURL: folderURL) }
+        return Status(stage: .ready, backups: backups(in: files), folderURL: folderURL)
     }
 
     /// Newest first. Dates come from the names `create` writes, in local time.
-    public static func backups(in directory: URL = directory) -> [File] {
+    public static func backups(in files: [StoredFile]) -> [File] {
         let formatter = stampFormatter()
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        return urls.compactMap { url -> File? in
-            let name = url.lastPathComponent
+        return files.compactMap { file -> File? in
+            let name = file.name
             guard name.hasPrefix("CaptainsLog-"), name.hasSuffix(".tar.xz.age"),
                 let date = formatter.date(from: String(name.dropFirst(12).prefix(17)))
             else { return nil }
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            return File(url: url, date: date, size: Int64(size))
+            return File(stored: file, date: date)
         }
         .sorted { $0.date > $1.date }
+    }
+
+    public static func backups(storage: any BackupStorage = defaultStorage) async throws -> [File] {
+        backups(in: try await storage.list())
+    }
+
+    private static func hasKey(_ files: [StoredFile]) -> Bool {
+        files.contains { $0.name == identityName } && files.contains { $0.name == recipientName }
     }
 
     /// Due when the last success is `interval` old, so sleep, a closed lid or a restart only delays it.
@@ -102,45 +103,21 @@ public enum Backup {
 
     /// Backs up the store into Google Drive, then deletes all but the newest `keep`.
     public static func run(keep: Int) async throws -> Created {
-        try await checkDrive()
-        return try await create(storeDirectory: Store.directory, backupDirectory: directory, keep: keep)
-    }
-
-    /// Throws why the backup folder can't be used. When Drive quits, its folder can vanish, or stay visible while
-    /// opening a file in it fails with "Operation not permitted", which reads like a missing permission.
-    private static func checkDrive() async throws {
-        let recipient = directory.appending(path: "recipient.txt")
-        let unreadable = exists(recipient) && (try? Data(contentsOf: recipient)) == nil
-        guard driveMissing || unreadable else { return }
-        if usesRealDrive, await !isDriveRunning() {
-            throw BackupError.failed(
-                "Google Drive isn't running. Open Google Drive for desktop, check you're signed in, and try again.")
-        }
-        if driveMissing { throw noDrive }
-        throw BackupError.failed(
-            "Can't read \(path(recipient)). Check Google Drive is signed in, and that this app can read it in System Settings → Privacy & Security → Files & Folders.")
-    }
-
-    /// Whether backups go to the real Google Drive, not a sandbox's stand-in or a folder set in the environment.
-    private static var usesRealDrive: Bool {
-        let env = ProcessInfo.processInfo.environment
-        return env["CAPTAINSLOG_DRIVE_DIR"] == nil && env["CAPTAINSLOG_BACKUP_DIR"] == nil && !Store.isScratch
-    }
-
-    private static func isDriveRunning() async -> Bool {
-        (try? await runProcess("/usr/bin/pgrep", arguments: ["-x", "Google Drive"])) != nil
+        let storage = defaultStorage
+        if try storage.needsLogin() { throw notLoggedIn }
+        return try await create(storeDirectory: Store.directory, storage: storage, keep: keep)
     }
 
     /// Encrypts a consistent snapshot of the store and `sync-history.json` to the backup key's recipient, then prunes.
     public static func create(
-        storeDirectory: URL, backupDirectory: URL, keep: Int, now: Date = .now
+        storeDirectory: URL, storage: any BackupStorage, keep: Int, now: Date = .now
     ) async throws -> Created {
         guard keep > 0 else { throw BackupError.failed("Keep at least one backup, not \(keep)") }
-        let recipient = backupDirectory.appending(path: "recipient.txt")
+        let files = try await storage.list()
         // Never encrypt to a key nobody can decrypt with.
-        guard exists(backupDirectory.appending(path: "identity.age")), exists(recipient) else {
+        guard hasKey(files), let recipientFile = files.first(where: { $0.name == recipientName }) else {
             throw BackupError.failed(
-                "No backup key in \(backupDirectory.path(percentEncoded: false)). Set up backups in Captain's Log's Settings → Backups.")
+                "No backup key in \(storage.location). Set up backups in Captain's Log's Settings → Backups.")
         }
         let age = try ageExecutable()
         let store = storeDirectory.appending(path: "CaptainsLog.store")
@@ -151,6 +128,8 @@ public enum Backup {
         let fm = FileManager.default
         let tmp = try makeTemporaryDirectory()
         defer { try? fm.removeItem(at: tmp) }
+        let recipient = tmp.appending(path: recipientName)
+        try await storage.download(recipientFile, to: recipient)
         let folder = tmp.appending(path: "CaptainsLog")
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
 
@@ -164,38 +143,25 @@ public enum Backup {
         let archive = tmp.appending(path: "CaptainsLog.tar.xz")
         try await run("/usr/bin/tar", ["-cJf", path(archive), "-C", path(tmp), "CaptainsLog"], timeout: .seconds(300))
 
-        // Written under .partial and renamed, so Drive never uploads half a backup.
         let name = "CaptainsLog-\(stampFormatter().string(from: now)).tar.xz.age"
-        let final = backupDirectory.appending(path: name)
-        let partial = backupDirectory.appending(path: name + ".partial")
-        try await run(age, ["-R", path(recipient), "-o", path(partial), path(archive)], timeout: .seconds(300))
-        try fm.moveItem(at: partial, to: final)
-        let size = (try? final.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let encrypted = tmp.appending(path: name)
+        try await run(age, ["-R", path(recipient), "-o", path(encrypted), path(archive)], timeout: .seconds(300))
+        let uploaded = try await storage.upload(encrypted, as: name)
         logger.info("Backed up to \(name)")
 
-        let pruned = prune(backupDirectory, keep: keep, now: now)
-        return Created(file: File(url: final, date: now, size: Int64(size)), pruned: pruned)
+        let pruned = try await prune(storage, keep: keep)
+        return Created(file: File(stored: uploaded, date: now), pruned: pruned)
     }
 
-    /// Deletes all but the newest `keep` backups, and `.partial` files a day old. Returns the deleted backups' names.
-    public static func prune(_ directory: URL, keep: Int, now: Date = .now) -> [String] {
-        let fm = FileManager.default
-        let urls = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        for url in urls where url.lastPathComponent.hasPrefix("CaptainsLog-") && url.pathExtension == "partial" {
-            if let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                now.timeIntervalSince(modified) > 86400
-            {
-                try? fm.removeItem(at: url)
-            }
-        }
-        // By the date in the name, so Drive touching mtimes doesn't matter.
+    /// Deletes all but the newest `keep` backups, by the date in their names. Returns the deleted backups' names.
+    public static func prune(_ storage: any BackupStorage, keep: Int) async throws -> [String] {
         var pruned: [String] = []
-        for file in backups(in: directory).dropFirst(keep) {
+        for file in backups(in: try await storage.list()).dropFirst(keep) {
             do {
-                try fm.removeItem(at: file.url)
-                pruned.append(file.url.lastPathComponent)
+                try await storage.delete(file.stored)
+                pruned.append(file.name)
             } catch {
-                logger.error("Couldn't prune \(file.url.lastPathComponent): \(error)")
+                logger.error("Couldn't prune \(file.name): \(error)")
             }
         }
         return pruned
@@ -204,20 +170,19 @@ public enum Backup {
     // MARK: - Restoring
 
     /// Throws why a restore can't start, if it can't.
-    public static func checkCanRestore() throws {
-        if driveMissing { throw noDrive }
-        guard exists(directory.appending(path: "identity.age")) else {
-            throw BackupError.failed(
-                "No backup key in \(directory.path(percentEncoded: false)), so there's nothing to restore from.")
-        }
+    public static func checkCanRestore(storage: any BackupStorage = defaultStorage) async throws {
+        if try storage.needsLogin() { throw notLoggedIn }
         _ = try ageExecutable()
+        guard try await storage.list().contains(where: { $0.name == identityName }) else {
+            throw BackupError.failed("No backup key in \(storage.location), so there's nothing to restore from.")
+        }
     }
 
-    /// Replaces the store with `backup`. Decrypts, unpacks and checks it in a temporary folder first; age asks for
-    /// the passphrase on the terminal. Then `confirm` is told where the current data folder will move, if there is
-    /// one, and nothing changes unless it returns true. Returns where the previous data went.
+    /// Replaces the store with `backup`. Downloads, decrypts, unpacks and checks it in a temporary folder first;
+    /// age asks for the passphrase on the terminal. Then `confirm` is told where the current data folder will
+    /// move, if there is one, and nothing changes unless it returns true. Returns where the previous data went.
     public static func restore(
-        _ backup: File, storeDirectory: URL = Store.directory, backupDirectory: URL = directory, now: Date = .now,
+        _ backup: File, storeDirectory: URL = Store.directory, storage: any BackupStorage = defaultStorage, now: Date = .now,
         confirm: (_ aside: URL?) -> Bool
     ) async throws -> URL? {
         let age = try ageExecutable()
@@ -225,11 +190,18 @@ public enum Backup {
         let tmp = try makeTemporaryDirectory()
         defer { try? fm.removeItem(at: tmp) }
 
-        // The private key is decrypted inside age, so it never touches the disk. Drive may download the backup first.
+        guard let identityFile = try await storage.list().first(where: { $0.name == identityName }) else {
+            throw BackupError.failed("No backup key in \(storage.location), so nothing changed.")
+        }
+        let identity = tmp.appending(path: identityName)
+        try await storage.download(identityFile, to: identity)
+        let encrypted = tmp.appending(path: backup.name)
+        try await storage.download(backup.stored, to: encrypted)
+
+        // The private key is decrypted inside age, so it never touches the disk.
         let archive = tmp.appending(path: "backup.tar.xz")
-        let identity = backupDirectory.appending(path: "identity.age")
         do {
-            try await runInteractiveProcess(age, arguments: ["-d", "-i", path(identity), "-o", path(archive), path(backup.url)])
+            try await runInteractiveProcess(age, arguments: ["-d", "-i", path(identity), "-o", path(archive), path(encrypted)])
         } catch ProcessError.nonZeroExit {
             throw BackupError.failed("Couldn't decrypt the backup, so nothing changed.")
         }
@@ -256,7 +228,7 @@ public enum Backup {
             if hadStore { try? fm.moveItem(at: aside, to: storeDirectory) }
             throw error
         }
-        logger.info("Restored \(backup.url.lastPathComponent)")
+        logger.info("Restored \(backup.name)")
         return hadStore ? aside : nil
     }
 
@@ -267,12 +239,7 @@ public enum Backup {
     /// Creates the key backups encrypt to: `identity.age`, the private key encrypted with `passphrase`, and
     /// `recipient.txt`, its public key. Refuses if a key exists, since replacing it would make every existing
     /// backup unreadable.
-    public static func createKey(passphrase: String) async throws {
-        if driveMissing { throw noDrive }
-        try await createKey(passphrase: passphrase, in: directory)
-    }
-
-    public static func createKey(passphrase: String, in backupDirectory: URL) async throws {
+    public static func createKey(passphrase: String, storage: any BackupStorage = defaultStorage) async throws {
         guard passphrase.count >= minimumPassphraseLength else {
             throw BackupError.failed("The passphrase needs at least \(minimumPassphraseLength) characters.")
         }
@@ -280,21 +247,23 @@ public enum Backup {
         guard !passphrase.contains(where: \.isNewline) else {
             throw BackupError.failed("The passphrase can't contain a line break.")
         }
-        let identityFile = backupDirectory.appending(path: "identity.age")
-        guard !exists(identityFile) else {
-            throw BackupError.failed("\(path(identityFile)) already exists. Backups are set up; not replacing the key.")
-        }
+        if try storage.needsLogin() { throw notLoggedIn }
         guard let age = findExecutable("age"), let keygen = findExecutable("age-keygen") else {
             throw BackupError.failed("age not found. Run: brew install age")
         }
-        let fm = FileManager.default
-        try fm.createDirectory(at: backupDirectory, withIntermediateDirectories: true)
+        // An identity alone is left from a setup that failed halfway: nothing can have been encrypted to it.
+        let files = try await storage.list()
+        let strays = files.filter { $0.name == identityName }
+        guard strays.isEmpty || (!files.contains { $0.name == recipientName } && backups(in: files).isEmpty) else {
+            throw BackupError.failed("\(storage.location) already has a backup key. Backups are set up; not replacing it.")
+        }
 
         // The private key only ever exists unencrypted in memory, and in a fifo nobody else can open.
         let identity = try await runProcess(keygen, arguments: []).stdout
         let recipient = try await runProcess(keygen, arguments: ["-y"], stdinData: identity).stdout
         let recipientLine = String(decoding: recipient, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let fm = FileManager.default
         let tmp = try makeTemporaryDirectory()
         defer { try? fm.removeItem(at: tmp) }
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path(tmp))
@@ -302,27 +271,29 @@ public enum Backup {
         guard mkfifo(path(fifo), 0o600) == 0 else {
             throw BackupError.failed("Couldn't create a fifo: \(String(cString: strerror(errno)))")
         }
-        do {
-            try await encrypt(identity, through: fifo, to: identityFile, passphrase: passphrase, age: age)
-        } catch {
-            try? fm.removeItem(at: identityFile)
-            throw error
-        }
+        let identityFile = tmp.appending(path: identityName)
+        try await encrypt(identity, through: fifo, to: identityFile, passphrase: passphrase, age: age)
 
-        // Decrypt it straight back, so a key that doesn't open with this passphrase is never left in place.
+        // Decrypt it straight back, so a key that doesn't open with this passphrase is never saved.
         let check = try? await runProcess(
             "/usr/bin/script",
             arguments: ["-q", "/dev/null", "/bin/sh", "-c", "\"$0\" -d \"$1\" | \"$2\" -y", age, path(identityFile), keygen],
             stdinData: Data((passphrase + "\n").utf8))
         let decrypted = check.map { String(decoding: $0.stdout, as: UTF8.self) } ?? ""
         guard decrypted.firstMatch(of: /age1[0-9a-z]+/).map({ String($0.output) }) == recipientLine else {
-            try? fm.removeItem(at: identityFile)
             throw BackupError.failed("The new key didn't decrypt with the passphrase. Nothing was saved; try again.")
         }
 
-        try recipient.write(to: backupDirectory.appending(path: "recipient.txt"))
-        for file in [identityFile, backupDirectory.appending(path: "recipient.txt")] {
-            try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: path(file))
+        let recipientFile = tmp.appending(path: recipientName)
+        try recipient.write(to: recipientFile)
+        for stray in strays { try await storage.delete(stray) }
+        // The identity first, and taken back if the recipient fails, so a recipient never exists without it.
+        let uploadedIdentity = try await storage.upload(identityFile, as: identityName)
+        do {
+            _ = try await storage.upload(recipientFile, as: recipientName)
+        } catch {
+            try? await storage.delete(uploadedIdentity)
+            throw error
         }
         logger.info("Created the backup key")
     }

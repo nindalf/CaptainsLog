@@ -7,7 +7,6 @@ struct BackupSettingsSection: View {
     @Environment(AppSettings.self) private var settings
     @Environment(SyncCoordinator.self) private var sync
 
-    @State private var status: Backup.Status?
     @State private var lastRun: SyncHistory.Entry?
     @State private var settingUp = false
     @State private var passphrase = ""
@@ -15,11 +14,19 @@ struct BackupSettingsSection: View {
     @State private var creatingKey = false
     @State private var keyError: String?
 
-    private static let driveDownload = URL(string: "https://www.google.com/drive/download/")!
-
     var body: some View {
         Section {
-            if let status {
+            if let error = sync.backupCheckError {
+                HStack {
+                    Text("Couldn't check backups: \(SyncStatusLabel.explain(error, source: .backup))")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button("Try Again", action: refresh)
+                }
+            }
+            if let status = sync.backupStatus {
                 if status.stage == .ready {
                     ready(status)
                 } else if settingUp {
@@ -34,11 +41,9 @@ struct BackupSettingsSection: View {
                 BackupInfoButton()
             }
         }
+        // The app rechecks on becoming active (`refreshSetup`), and after each backup.
         .task { refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refresh()
-        }
-        .onChange(of: sync.isBackingUp) { refresh() }
+        .onChange(of: sync.isBackingUp) { lastRun = SyncHistory.load().sources[.backup] }
     }
 
     private var offer: some View {
@@ -58,12 +63,12 @@ struct BackupSettingsSection: View {
 
     @ViewBuilder
     private func steps(_ stage: Backup.Stage) -> some View {
-        step(1, "Install Google Drive for desktop", for: .needsDrive, current: stage) {
-            Text("Sign in with your work account. It creates the Google Drive folder in your home folder.")
-            HStack {
-                Link("Download Google Drive", destination: Self.driveDownload)
-                Spacer()
-                Button("Check Again", action: refresh)
+        step(1, "Log in to Google Drive", for: .needsLogin, current: stage) {
+            if sync.canLogInToGoogle {
+                Text("Log in with your work account and allow access to Google Drive. Captain's Log can only see the files it creates there: a \"Captain's Log backups\" folder and what's in it.")
+                GoogleLoginControl(scope: GoogleLogin.driveScope)
+            } else {
+                Text(SetupInstruction.noOAuthClient)
             }
         }
         step(2, "Install age", for: .needsAge, current: stage) {
@@ -143,7 +148,7 @@ struct BackupSettingsSection: View {
                 try await Backup.createKey(passphrase: chosen)
                 passphrase = ""
                 confirmation = ""
-                refresh()
+                await sync.refreshBackupStatus()
                 await sync.backUp()
             } catch {
                 keyError = error.localizedDescription
@@ -166,7 +171,7 @@ struct BackupSettingsSection: View {
             }
         }
         if let lastRun, lastRun.isFailing, let error = lastRun.lastError {
-            Text(error)
+            Text(SyncStatusLabel.explain(error, source: .backup))
                 .font(.caption)
                 .foregroundStyle(.red)
                 .textSelection(.enabled)
@@ -190,8 +195,10 @@ struct BackupSettingsSection: View {
             Text("\(status.backups.count) kept now, about \(coverage) of history when full")
         }
         HStack {
-            Button("Show in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([Backup.directory])
+            if let folder = status.folderURL {
+                Button(folder.isFileURL ? "Show in Finder" : "Open in Google Drive") {
+                    NSWorkspace.shared.open(folder)
+                }
             }
             Spacer()
             Button("Back Up Now") { Task { await sync.backUp() } }
@@ -208,8 +215,8 @@ struct BackupSettingsSection: View {
     }
 
     private func refresh() {
-        status = Backup.status()
         lastRun = SyncHistory.load().sources[.backup]
+        Task { await sync.refreshBackupStatus() }
     }
 }
 
@@ -226,8 +233,8 @@ private struct BackupInfoButton: View {
         .popover(isPresented: $showing, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("How backups work").font(.headline)
-                Text("Backups are saved to your work Google Drive.")
-                Text("Each one is encrypted with `age`. The key that unlocks them sits in the same folder, protected by your passphrase.")
+                Text("Backups are saved to a \"Captain's Log backups\" folder in your work Google Drive. Captain's Log can only see the files it creates there, nothing else in your Drive.")
+                Text("Each one is encrypted with `age`. The key that unlocks them sits in the same folder, protected by your passphrase. Old backups go to Drive's trash.")
                 Text("Without the passphrase, nobody can read or restore them: not Google, not your Drive admins, not even you. Don't lose it; it can't be recovered.")
             }
             .fixedSize(horizontal: false, vertical: true)

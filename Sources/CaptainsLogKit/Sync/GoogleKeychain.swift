@@ -21,6 +21,7 @@ public struct GoogleCredentials: Codable, Sendable, Equatable {
 enum GoogleKeychain {
     /// A sandbox logs in to an item of its own, so trying the login there never replaces the real one.
     private static var service: String { "com.nindalf.captainslog.google" + (Store.isScratch ? ".scratch" : "") }
+    /// Named before the login covered Drive too; kept so existing logins are still found.
     private static let account = "calendar"
 
     private static func query(_ service: String) -> [String: Any] {
@@ -65,7 +66,7 @@ enum GoogleKeychain {
         var item = query(service)
         item[kSecValueData as String] = try JSONEncoder().encode(credentials)
         item[kSecAttrGeneric as String] = Data(scopes.joined(separator: " ").utf8)
-        item[kSecAttrLabel as String] = "Captain's Log: Google Calendar"
+        item[kSecAttrLabel as String] = "Captain's Log: Google"
         item[kSecAttrAccess as String] = try access()
         let status = SecItemAdd(item as CFDictionary, nil)
         guard status == errSecSuccess else { throw GoogleAuthError.keychain(status) }
@@ -80,7 +81,7 @@ enum GoogleKeychain {
     private static func access() throws -> SecAccess {
         let cli = Bundle.main.bundleURL.appending(path: "Contents/Helpers/captains-log").path(percentEncoded: false)
         let paths: [String?] = FileManager.default.isExecutableFile(atPath: cli) ? [nil, cli] : [nil]
-        return try (LegacyAccess() as LegacyAccessMaking).make(label: "Captain's Log: Google Calendar", trusting: paths)
+        return try (LegacyAccess() as LegacyAccessMaking).make(label: "Captain's Log: Google", trusting: paths)
     }
 }
 

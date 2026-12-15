@@ -22,7 +22,7 @@ struct CalendarTabView: View {
         .navigationTitle("Calendar")
     }
 
-    private var setup: SetupInstruction? { SetupInstruction.calendar(syncCoordinator.calendarSetup, canLogIn: syncCoordinator.canLogInToCalendar) }
+    private var setup: SetupInstruction? { SetupInstruction.calendar(syncCoordinator.calendarSetup, canLogIn: syncCoordinator.canLogInToGoogle) }
 
     /// A setup step, over a calendar that still shows what synced before. A failing sync shows in
     /// the sidebar's footer, as every source's does.

@@ -4,7 +4,7 @@ A personal work log for macOS: a SwiftUI app, a `captains-log` CLI and skills fo
 
 It reads your calendar and your GitHub activity, and you'll keep sensitive notes in it. So it promises little, and the promises are easy to check:
 
-1. **It changes nothing you didn't ask it to.** It fetches from GitHub (through `gh`) and Google Calendar (through Google's API). It never writes to GitHub. On Calendar it declines or deletes an event only when you tell it to, and writes nothing else.
+1. **It changes nothing you didn't ask it to.** It fetches from GitHub (through `gh`) and Google Calendar (through Google's API). It never writes to GitHub. On Calendar it declines or deletes an event only when you tell it to, and writes nothing else. In Google Drive it can only access the one folder it creates for backups, and Google, not the app's code, enforces that.
 2. **The app calls no AI.** No LLM calls and no API spend. Claude sees your data only when you ask it something in Claude Code, which reads the store through the CLI.
 3. **Your data stays on your Mac.** Everything lives in one SQLite file on your laptop. Backups go to your own Google Drive, encrypted so nobody else can read them. Nothing goes to iCloud.
 
@@ -25,13 +25,13 @@ The last two rows are the sensitive ones. They're the same notes people already 
 - **The store:** `~/Library/Application Support/CaptainsLog/CaptainsLog.store` (SQLite, through SwiftData), plus `sync-history.json` beside it (sync timestamps and error messages). `Store.directory` in `Sources/CaptainsLogKit/Store.swift`. The app doesn't encrypt the store itself; it relies on FileVault. macOS doesn't sync this folder to iCloud.
 - **The Google login:** a login keychain item. See [Credentials](#credentials).
 - **Settings:** UserDefaults, the app's `com.nindalf.captainslog` domain (`Sources/CaptainsLogKit/Settings.swift`; the CLI opens it as a suite). Repo names, calendar names, intervals. No credentials.
-- **Backups:** `~/Google Drive/My Drive/CaptainsLog backups/`, in the user's work Google Drive. See [Backups](#backups).
+- **Backups:** a `Captain's Log backups` folder the app creates at the top of the user's work Google Drive, uploaded through the Drive API. It's the only part of the Drive the app can reach. See [Backups](#backups).
 - **Skill links:** `captains-log skills install` symlinks the bundled skills into `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`) and, for Codex, `~/.agents/skills`, for whichever agents are set up (`Sources/CaptainsLogKit/Skills.swift`). It only ever replaces or removes links that point into a Captain's Log app; a checkout's links and real folders are left alone. The Homebrew cask runs it on install and `skills uninstall` on uninstall, inside Homebrew's sandbox with only `~/.claude/skills` and `~/.agents/skills` writable, so it can't create a missing `~/.claude` or `~/.agents`.
 - **Logs:** `os.Logger`, subsystem `com.nindalf.captainslog`. No interpolation is marked `privacy: .public`, so dynamic values (titles, names, errors) are redacted in the persisted unified log.
 
 ## External access
 
-The only network code of the app and CLI is the Google Calendar client in `Sources/CaptainsLogKit/Sync/` (`GoogleCalendarAPI`, `GoogleAuth`, `GoogleLogin`), over `URLSession` to two Google hosts, and the login's listener on `127.0.0.1`. No web views, no LLM calls. These are all its requests:
+The only network code of the app and CLI is the Google client in `Sources/CaptainsLogKit/Sync/` (`GoogleCalendarAPI`, `GoogleDriveAPI`, `GoogleAuth`, `GoogleLogin`), over `URLSession` to two Google hosts, and the login's listener on `127.0.0.1`. No web views, no LLM calls. These are all its requests:
 
 | Request | Call site |
 |---|---|
@@ -40,6 +40,11 @@ The only network code of the app and CLI is the Google Calendar client in `Sourc
 | `GET .../calendars/primary/events/{eventId}`, before each write | `CalendarWrite` |
 | `PATCH .../calendars/primary/events/{eventId}?sendUpdates=all` with `{attendees: [me, declined], attendeesOmitted: true}` | `CalendarWrite.decline` |
 | `DELETE .../calendars/primary/events/{eventId}?sendUpdates=all`, only on an event I organise | `CalendarWrite.delete` |
+| `GET https://www.googleapis.com/drive/v3/files?q=...`: the folder tagged `captainslog=backups`, and the files in it, every page | `DriveBackupStorage` |
+| `POST .../drive/v3/files`: that folder, created at the top of My Drive with the tag | `DriveBackupStorage` (on the first upload) |
+| `POST .../upload/drive/v3/files?uploadType=resumable`, then `PUT` to the session URL Google returns: a backup, or the key's two files | `Backup.create`, `Backup.createKey` |
+| `GET .../drive/v3/files/{id}?alt=media`: `recipient.txt` to back up; `identity.age` and a backup to restore | `Backup.create`, `Backup.restore` |
+| `PATCH .../drive/v3/files/{id}` with `{trashed: true}`: a pruned backup to Drive's trash | `Backup.prune` |
 | `POST https://oauth2.googleapis.com/token`: a login's code for a token, or a refresh | `GoogleLogin.run`, `GoogleAuth` |
 
 The login opens Google's consent page in the browser (`accounts.google.com`, when the user clicks) and listens on `127.0.0.1`, on a free port, only until Google redirects back with a code, or the user cancels, or 15 minutes pass. It's bound to the loopback address, so nothing off the laptop can reach it, and it checks a random `state` and uses PKCE, so another local process can't swap in its own code.
@@ -55,7 +60,7 @@ Everything else external goes through `runProcess` in `Sources/CaptainsLogKit/Pr
 | `/usr/bin/script` | `-q /dev/null age -p -o identity.age <fifo>`, then `sh -c 'age -d identity.age \| age-keygen -y'` to check it | `Backup.createKey` |
 | `/usr/bin/tar`, `/opt/homebrew/bin/age` | `-cJf` and `-R recipient.txt -o`, to back up; `-d -i identity.age -o` and `-xJf`, to restore | `Backup.create`, `Backup.restore` |
 
-Every call above reads, except two Calendar writes: declining an event and deleting one I organise, each only when the user clicks it. Nothing writes to GitHub.
+Every call above reads, except two Calendar writes, declining an event and deleting one I organise, each only when the user clicks it, and the Drive writes to the backup folder. Nothing writes to GitHub.
 
 The only other outbound action is opening a URL in the default browser when the user clicks one (a PR, a document link, a link in their own notes), through `NSWorkspace.shared.open`.
 
@@ -64,23 +69,25 @@ The only other outbound action is opening a URL in the default browser when the 
 The app holds one credential, the Google login. `gh` keeps its own token and is called as a subprocess. The tokens' scopes, not the app's code, bound what a compromise of the app could do:
 
 - **GitHub.** `gh auth login` grants `repo`, `read:org` and `gist` by default, which can write. The app only runs the read commands above. A fine-grained, read-only token through `GH_TOKEN` would cap this at the token level; it isn't tested or documented yet.
-- **Google Calendar.** The Calendar tab's Log In button asks for the `calendar` scope alone, read and write, so the app can decline and delete events. It keeps a **refresh token**, which lasts until revoked, and with it the OAuth client's ID and secret, which a refresh needs. Anyone holding the three can read and change the user's calendar. Revoke it at myaccount.google.com, under Security › Third-party connections; the app then asks to log in again. Access tokens, which last an hour, are only ever in memory.
+- **Google.** One login, asked for one scope at a time with `include_granted_scopes`, so a single refresh token carries both. The Calendar tab asks for `calendar`, read and write, so the app can decline and delete events. Settings → Backups asks for `drive.file`, under which Google lets the app reach only the files its OAuth client's project created: the backup folder and the files the app put in it. Nothing else in the user's Drive is visible to the token, including files the user adds to that folder by hand, so not even a compromised app could read or change them. A build from source with its own client can't see the release's backups. It keeps a **refresh token**, which lasts until revoked, and with it the OAuth client's ID and secret, which a refresh needs. Anyone holding the three can read and change the user's calendar, and read and replace the (encrypted) backups. Revoke it at myaccount.google.com, under Security › Third-party connections; the app then asks to log in again. Access tokens, which last an hour, are only ever in memory.
 - **Where the refresh token lives.** In the login keychain, as a generic password, service `com.nindalf.captainslog.google` (`GoogleKeychain`). Its access list names the app and the CLI in `Contents/Helpers` by code signature, so those two read it without a prompt, across upgrades, as long as both are signed with the same Developer ID; any other program gets the Keychain's prompt. It's a legacy keychain item because sharing a data-protection keychain item needs entitlements a bare CLI binary can't carry. The granted scopes sit in the item's attributes, which aren't encrypted or access-controlled, so the setup check reads them without touching the token. A build signed ad hoc gets a prompt after each rebuild. The token is never written anywhere outside the keychain: not a file, the store or a backup.
-- **The OAuth client is the release's own.** Everyone using the release logs in through one Desktop OAuth client, in the maintainer's Google Cloud project. It's an external app, verified by Google for the `calendar` scope, so any Google account can sign in, as long as its Workspace admin allows third-party apps. The client only identifies the app to Google: tokens and calendar data stay on each laptop, and the project's owners can't see them. Google treats a Desktop client's secret as not confidential, so anyone with the app can read it and that exposes nothing. Releases carry it as `GoogleClient.json` in the app's Resources, gitignored so it stays out of the public repo. The login saves it in the keychain item with the refresh token, so the CLI can refresh without the app's bundle.
+- **The OAuth client is the release's own.** Everyone using the release logs in through one Desktop OAuth client, in the maintainer's Google Cloud project. It's an external app, verified by Google for the `calendar` scope (`drive.file` is non-sensitive), so any Google account can sign in, as long as its Workspace admin allows third-party apps. The client only identifies the app to Google: tokens, calendar data and backups stay with each user, and the project's owners can't see them. Google treats a Desktop client's secret as not confidential, so anyone with the app can read it and that exposes nothing. Releases carry it as `GoogleClient.json` in the app's Resources, gitignored so it stays out of the public repo. The login saves it in the keychain item with the refresh token, so the CLI can refresh without the app's bundle.
 
 ## Backups
 
 The app runs `Backup.create` (`Sources/CaptainsLogKit/Backup/Backup.swift`) once a day by default (hourly at most), and `captains-log backup` runs it by hand:
 
 1. SQLite's backup API, reading the store read-only, takes a consistent snapshot into a temporary folder, deleted afterwards, and checks it with `PRAGMA integrity_check`.
-2. `tar -cJ` compresses it and `age -R recipient.txt` encrypts it to the user's X25519 public key. Plaintext never reaches Drive.
-3. It writes the backup under a `.partial` name and renames it when complete, then prunes to the newest 30 (configurable).
+2. `tar -cJ` compresses it and `age -R recipient.txt` encrypts it to the user's X25519 public key, downloaded from the backup folder. Plaintext never reaches Drive.
+3. It uploads the backup with a resumable upload, which Drive shows only once complete, then prunes to the newest 30 (configurable). Pruned backups go to Drive's trash, where Drive deletes them after 30 days.
 
 Retention (Settings › Retention, on by default) deletes old interviews, meetings, calendar events and PRs from the store, but backups taken before keep them until they're pruned: up to 30 backups, a month at the default daily interval.
 
-`Backup.createKey` (Settings → Backups, or `captains-log backup-setup`) creates the key pair once with `age-keygen`. The private key is encrypted with a passphrase the user chooses (`age -p`, scrypt) and saved beside the backups as `identity.age`. The unencrypted private key exists only in memory, and in a `mkfifo -m 600` pipe inside a `0700` temporary folder on its way to `age`. The CLI reads the passphrase with `readpassphrase(3)`, so it isn't echoed or kept in shell history. Neither Google, Drive admins nor anyone else holding the folder can decrypt a backup without the passphrase. There's no recovery: a lost passphrase means lost backups.
+`Backup.createKey` (Settings → Backups, or `captains-log backup-setup`) creates the key pair once with `age-keygen`. The private key is encrypted with a passphrase the user chooses (`age -p`, scrypt) and uploaded beside the backups as `identity.age`. The unencrypted private key exists only in memory, and in a `mkfifo -m 600` pipe inside a `0700` temporary folder on its way to `age`. The CLI reads the passphrase with `readpassphrase(3)`, so it isn't echoed or kept in shell history. Neither Google, Drive admins nor anyone else holding the folder can decrypt a backup without the passphrase. There's no recovery: a lost passphrase means lost backups.
 
-`captains-log restore` is interactive only: it refuses without a terminal, so an agent can't run it. It moves the current store aside instead of deleting it.
+`captains-log restore` is interactive only: it refuses without a terminal, so an agent can't run it. It downloads the key and the backup into a temporary folder, and moves the current store aside instead of deleting it.
+
+A sandbox (`Store.isScratch`) logs in to a keychain item of its own, and backs up to a folder of its own, `Captain's Log backups (sandbox)`, tagged `backups-sandbox`. The same OAuth client could reach the real folder, but the sandbox only ever looks up its own tag.
 
 ## Claude Code and Codex
 
@@ -117,8 +124,8 @@ code), write to Calendar only to decline or delete an event when asked, never
 write to GitHub, call no LLMs, keep only a Google refresh token in the Keychain,
 and write only to
 ~/Library/Application Support/CaptainsLog, its own UserDefaults, age-encrypted
-backups in ~/Google Drive/My Drive/CaptainsLog backups, and skill symlinks in
-~/.claude/skills and ~/.agents/skills.
+backups in its own Google Drive folder (through the Drive API, drive.file
+scope), and skill symlinks in ~/.claude/skills and ~/.agents/skills.
 Verify each claim: find every subprocess, network call, file write and
 credential access, in the app (captainslog/), the shared package
 (Sources/CaptainsLogKit/), the CLI (Sources/captains-log/), the Homebrew cask

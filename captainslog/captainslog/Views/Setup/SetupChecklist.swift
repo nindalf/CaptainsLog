@@ -77,7 +77,8 @@ struct SetupChecklist: View {
 
     var body: some View {
         // Wait for the first setup check, so done steps don't show as to-do for a moment.
-        if sync.githubSetup != nil, sync.calendarSetup != nil, sync.backupStage != nil {
+        // A backup check that failed offline counts as checked: the step's button leads to Settings, which says why.
+        if sync.githubSetup != nil, sync.calendarSetup != nil, sync.backupStage != nil || sync.backupCheckError != nil {
             let steps = steps
             let done = steps.filter(isDone)
             let pending = steps.filter { !isDone($0) }
@@ -158,7 +159,7 @@ struct SetupChecklist: View {
                 SetupInstructionView(instruction: instruction, style: .inline)
             }
         case .calendar:
-            if let instruction = SetupInstruction.calendar(sync.calendarSetup, canLogIn: sync.canLogInToCalendar) {
+            if let instruction = SetupInstruction.calendar(sync.calendarSetup, canLogIn: sync.canLogInToGoogle) {
                 SetupInstructionView(instruction: instruction, style: .inline)
             }
         case .roster:

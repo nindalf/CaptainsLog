@@ -2,7 +2,7 @@ import Foundation
 import Security
 import os
 
-private let logger = Logger(subsystem: "com.nindalf.captainslog", category: "sync.calendar")
+private let logger = Logger(subsystem: "com.nindalf.captainslog", category: "sync.google")
 
 public enum GoogleAuthError: Error, LocalizedError {
     case loggedOut
@@ -12,7 +12,7 @@ public enum GoogleAuthError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .loggedOut:
-            "Not logged in to Google Calendar. Log in on the Calendar tab."
+            "Not logged in to Google. Log in on the Calendar tab, or in Settings → Backups."
         case .keychain(let status):
             "Couldn't use the Google login in the Keychain: \(SecCopyErrorMessageString(status, nil) as String? ?? "error \(status)")"
         case .tokenRequest(let error, let description):
@@ -98,13 +98,37 @@ public actor GoogleAuth {
             access = (response.accessToken, now().addingTimeInterval(TimeInterval(response.expiresIn)))
             return response.accessToken
         } catch GoogleAuthError.tokenRequest(error: "invalid_grant", _) {
-            logger.error("Google revoked the calendar login")
+            logger.error("Google revoked the login")
             // A login during the refresh replaced these credentials; keep it.
             guard self.credentials == credentials else { throw GoogleAuthError.loggedOut }
             self.credentials = nil
             access = nil
             try store.delete(credentials)
             throw GoogleAuthError.loggedOut
+        }
+    }
+}
+
+extension GoogleAuth {
+    /// Sends the request `make` builds around an access token. Retries once on a 401, with a refreshed token.
+    nonisolated func send(
+        _ service: String, via send: HTTPSend, _ make: (_ token: String) throws -> URLRequest
+    ) async throws -> (Data, HTTPURLResponse) {
+        var retried = false
+        while true {
+            let token = try await accessToken()
+            let (data, response) = try await send(try make(token))
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            if status == 401, !retried {
+                await reject(token)
+                retried = true
+                continue
+            }
+            guard (200..<300).contains(status), let http else {
+                throw GoogleAPIError(service: service, status: status, body: data)
+            }
+            return (data, http)
         }
     }
 }

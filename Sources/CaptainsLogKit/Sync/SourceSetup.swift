@@ -66,6 +66,6 @@ public enum SetupCheck {
     /// Nil scopes means logged out. A `calendar.readonly` login counts as missing its scope.
     public static func calendarSetup(scopes: [String]?) -> SourceSetup {
         guard let scopes else { return .notLoggedIn }
-        return scopes.contains(GoogleLogin.scope) ? .ready : .missingScope
+        return scopes.contains(GoogleLogin.calendarScope) ? .ready : .missingScope
     }
 }
