@@ -1,8 +1,8 @@
 # Edit this in github.com/nindalf/CaptainsLog (homebrew/captains-log.rb). `just release` sets version and
 # sha256 there and publishes it to github.com/nindalf/homebrew-tap
 cask "captains-log" do
-  version "0.17.2"
-  sha256 "d9a35ad3034d512625b5ec499597aeb3ac534c83b5394f6bd34c4d7e03abf194"
+  version "0.18.0"
+  sha256 "02a740033745e5b4d35796b79b91df6ede07a61eb9f236ac3dfa351c1d7e1037"
 
   url "https://github.com/nindalf/CaptainsLog/releases/download/v#{version}/CaptainsLog-#{version}.zip"
   name "Captain's Log"
